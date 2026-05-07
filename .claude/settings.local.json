@@ -1,0 +1,26 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(pnpm -v)",
+      "Bash(java *)",
+      "Bash(npm install *)",
+      "Bash(docker-compose up *)",
+      "Bash(docker compose version *)",
+      "Bash(/c/Program Files/Docker/Docker/resources/bin/docker.exe compose *)",
+      "Bash(/c/Program Files/Docker/Docker/resources/bin/docker.exe ps *)",
+      "Bash(\"/c/Program Files/Docker/Docker/resources/bin/docker.exe\" exec mysql mysql -uroot -p123456 -e \"SELECT 1\")",
+      "Bash(corepack enable *)",
+      "Bash(corepack prepare *)",
+      "Bash(cmd *)",
+      "Bash(powershell *)",
+      "Bash(mvn spring-boot:run *)",
+      "Bash(pnpm install *)",
+      "Bash(pnpm dev *)",
+      "Bash(netstat -ano)",
+      "Bash(tasklist)",
+      "Bash(powershell.exe *)",
+      "Bash(docker --version)",
+      "Bash(docker-compose --version)"
+    ]
+  }
+}
