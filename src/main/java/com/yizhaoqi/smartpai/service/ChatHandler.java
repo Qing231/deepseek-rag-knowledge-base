@@ -4,7 +4,13 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yizhaoqi.smartpai.client.DeepSeekClient;
+import com.yizhaoqi.smartpai.entity.ChatMessage;
+import com.yizhaoqi.smartpai.entity.ChatSession;
 import com.yizhaoqi.smartpai.entity.SearchResult;
+import com.yizhaoqi.smartpai.model.User;
+import com.yizhaoqi.smartpai.repository.ChatMessageRepository;
+import com.yizhaoqi.smartpai.repository.ChatSessionRepository;
+import com.yizhaoqi.smartpai.repository.UserRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.core.RedisTemplate;
@@ -29,12 +35,15 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 @Service
 public class ChatHandler {
-    
+
     private static final Logger logger = LoggerFactory.getLogger(ChatHandler.class);
     private final RedisTemplate<String, String> redisTemplate;
     private final HybridSearchService searchService;
     private final DeepSeekClient deepSeekClient;
     private final ObjectMapper objectMapper;
+    private final ChatMessageRepository chatMessageRepository;
+    private final ChatSessionRepository chatSessionRepository;
+    private final UserRepository userRepository;
     
     // 用于存储每个会话的完整响应
     private final Map<String, StringBuilder> responseBuilders = new ConcurrentHashMap<>();
@@ -44,43 +53,78 @@ public class ChatHandler {
     private final Map<String, Boolean> stopFlags = new ConcurrentHashMap<>();
     // 用于存储每个会话的引用映射：sessionId -> {referenceNumber -> fileMd5}
     private final Map<String, Map<Integer, String>> sessionReferenceMappings = new ConcurrentHashMap<>();
+    // 用于存储 WebSocket session ID 到数据库 session ID 的映射
+    private final Map<String, Long> dbSessionIdMappings = new ConcurrentHashMap<>();
 
     public ChatHandler(RedisTemplate<String, String> redisTemplate,
                       HybridSearchService searchService,
-                      DeepSeekClient deepSeekClient) {
+                      DeepSeekClient deepSeekClient,
+                      ChatMessageRepository chatMessageRepository,
+                      ChatSessionRepository chatSessionRepository,
+                      UserRepository userRepository) {
         this.redisTemplate = redisTemplate;
         this.searchService = searchService;
         this.deepSeekClient = deepSeekClient;
         this.objectMapper = new ObjectMapper();
+        this.chatMessageRepository = chatMessageRepository;
+        this.chatSessionRepository = chatSessionRepository;
+        this.userRepository = userRepository;
     }
 
     public void processMessage(String userId, String userMessage, WebSocketSession session) {
         logger.info("开始处理消息，用户ID: {}, 会话ID: {}", userId, session.getId());
         try {
-            // 1. 获取或创建会话 ID
+            // 解析消息，提取可能的 sessionId
+            Long parsedSessionId = null;
+            String parsedMessage = userMessage;
+
+            // 检查是否是 JSON 格式（带 sessionId）
+            if (userMessage.trim().startsWith("{")) {
+                try {
+                    Map<String, Object> jsonMsg = objectMapper.readValue(userMessage, Map.class);
+                    if (jsonMsg.containsKey("sessionId")) {
+                        parsedSessionId = Long.parseLong(jsonMsg.get("sessionId").toString());
+                    }
+                    if (jsonMsg.containsKey("message")) {
+                        parsedMessage = jsonMsg.get("message").toString();
+                    }
+                } catch (Exception e) {
+                    logger.debug("消息不是JSON格式，当作普通文本处理");
+                }
+            }
+
+            // 如果没有 sessionId，从 Redis 获取或创建
+            final Long dbSessionId = parsedSessionId != null ? parsedSessionId : getOrCreateDbSessionId(userId);
+            final String actualMessage = parsedMessage;
+
+            logger.info("数据库会话ID: {}, 用户ID: {}", dbSessionId, userId);
+
+            // 1. 获取或创建会话 ID (Redis)
             String conversationId = getOrCreateConversationId(userId);
-            logger.info("会话ID: {}, 用户ID: {}", conversationId, userId);
-            
+            logger.info("Redis会话ID: {}, 用户ID: {}", conversationId, userId);
+
             // 为当前会话创建响应构建器
             responseBuilders.put(session.getId(), new StringBuilder());
+            // 保存数据库会话ID映射
+            dbSessionIdMappings.put(session.getId(), dbSessionId);
             // 创建一个CompletableFuture来跟踪响应完成状态
             CompletableFuture<String> responseFuture = new CompletableFuture<>();
             responseFutures.put(session.getId(), responseFuture);
-            
+
             // 2. 获取对话历史
             List<Map<String, String>> history = getConversationHistory(conversationId);
             logger.debug("获取到 {} 条历史对话", history.size());
-            
+
             // 3. 执行带权限过滤的混合搜索
-            List<SearchResult> searchResults = searchService.searchWithPermission(userMessage, userId, 5);
+            List<SearchResult> searchResults = searchService.searchWithPermission(actualMessage, userId, 5);
             logger.debug("搜索结果数量: {}", searchResults.size());
-            
+
             // 4. 构建上下文
             String context = buildContext(searchResults, session.getId());
-            
+
             // 5. 调用 DeepSeek API 并处理流式响应
             logger.info("调用DeepSeek API生成回复");
-            deepSeekClient.streamResponse(userMessage, context, history, 
+            deepSeekClient.streamResponse(actualMessage, context, history,
                 chunk -> {
                     // 累积响应内容
                     StringBuilder responseBuilder = responseBuilders.get(session.getId());
@@ -90,136 +134,65 @@ public class ChatHandler {
                     sendResponseChunk(session, chunk);
                 },
                 error -> {
-                    // 处理错误并完成future
+                    // 处理错误
                     handleError(session, error);
                     // 发送响应完成通知（错误情况）
                     sendCompletionNotification(session);
                     responseFuture.completeExceptionally(error);
-                    // 清理会话响应构建器
+                    // 清理
                     responseBuilders.remove(session.getId());
                     responseFutures.remove(session.getId());
+                    dbSessionIdMappings.remove(session.getId());
+                },
+                () -> {
+                    // 响应完成回调
+                    StringBuilder responseBuilder = responseBuilders.get(session.getId());
+                    if (responseBuilder != null) {
+                        String completeResponse = responseBuilder.toString();
+                        logger.info("DeepSeek流式响应完成，长度: {}", completeResponse.length());
+
+                        // 发送响应完成通知
+                        sendCompletionNotification(session);
+
+                        // 更新对话历史并保存到数据库
+                        updateConversationHistory(conversationId, actualMessage, completeResponse, session.getId());
+
+                        // 清理
+                        responseBuilders.remove(session.getId());
+                        responseFutures.remove(session.getId());
+
+                        logger.info("消息处理完成，用户ID: {}", userId);
+                    }
                 });
-            
-            // 6. 启动一个后台任务检查并标记响应完成
+
+            // 6. 超时保护线程（仅处理超时情况）
             new Thread(() -> {
                 try {
-                    // 等待最多30秒，给API足够的响应时间
-                    Thread.sleep(3000); // 先等待3秒钟，让API有时间开始响应
-                    
-                    // 获取当前累积的响应内容
-                    StringBuilder responseBuilder = responseBuilders.get(session.getId());
-                    
-                    // 如果响应构建器存在并且已有内容，认为响应已完成
-                    if (responseBuilder != null) {
-                        // 记录最后2秒的响应变化，检测是否停止增长
-                        String lastResponse = responseBuilder.toString();
-                        int lastLength = lastResponse.length();
-                        
-                        Thread.sleep(2000); // 再等待2秒
-                        
-                        // 再次检查是否有新内容
-                        if (responseBuilder.length() == lastLength) {
-                            // 没有新内容，可以认为响应已完成
-                            responseFuture.complete(responseBuilder.toString());
-                            logger.info("DeepSeek响应已完成，长度: {}", responseBuilder.length());
-                            
-                            // 发送响应完成通知
+                    Thread.sleep(60000); // 等待60秒超时
+
+                    // 如果响应仍未完成，强制完成
+                    if (!responseFuture.isDone()) {
+                        StringBuilder responseBuilder = responseBuilders.get(session.getId());
+                        if (responseBuilder != null) {
+                            logger.warn("响应超时，强制完成");
                             sendCompletionNotification(session);
-                            
-                            // 更新对话历史
-                            String completeResponse = responseBuilder.toString();
-                            updateConversationHistory(conversationId, userMessage, completeResponse);
-                            
-                            // 输出对话存储信息以便调试
-                            String redisKey = "user:" + userId + ":current_conversation";
-                            logger.info("对话存储信息 - Redis键: {}, 值: {}", redisKey, conversationId);
-                            
-                            // 清理会话响应构建器
+                            responseFuture.complete(responseBuilder.toString());
                             responseBuilders.remove(session.getId());
                             responseFutures.remove(session.getId());
-                            logger.info("消息处理完成，用户ID: {}", userId);
-                        } else {
-                            // 仍有新内容，继续等待
-                            logger.debug("响应仍在继续，等待完成...");
-                            // 再等待最多25秒
-                            for (int i = 0; i < 5; i++) {
-                                Thread.sleep(5000);
-                                if (responseBuilder != null) {
-                                    lastLength = responseBuilder.length();
-                                    // 再次检查2秒内是否有新内容
-                                    Thread.sleep(2000);
-                                    if (responseBuilder.length() == lastLength) {
-                                        // 没有新内容，可以认为响应已完成
-                                        responseFuture.complete(responseBuilder.toString());
-                                        
-                                        // 发送响应完成通知
-                                        sendCompletionNotification(session);
-                                        
-                                        // 更新对话历史
-                                        String completeResponse = responseBuilder.toString();
-                                        updateConversationHistory(conversationId, userMessage, completeResponse);
-                                        
-                                        // 输出对话存储信息以便调试
-                                        String redisKey = "user:" + userId + ":current_conversation";
-                                        logger.info("对话存储信息 - Redis键: {}, 值: {}", redisKey, conversationId);
-                                        
-                                        // 清理会话响应构建器
-                                        responseBuilders.remove(session.getId());
-                                        responseFutures.remove(session.getId());
-                                        logger.info("消息处理完成，用户ID: {}", userId);
-                                        return;
-                                    }
-                                }
-                            }
-                            
-                            // 如果经过多次检查仍未完成，强制完成
-                            if (!responseFuture.isDone()) {
-                                responseFuture.complete(responseBuilder.toString());
-                                
-                                // 发送响应完成通知
-                                sendCompletionNotification(session);
-                                
-                                // 更新对话历史
-                                String completeResponse = responseBuilder.toString();
-                                updateConversationHistory(conversationId, userMessage, completeResponse);
-                                
-                                // 输出对话存储信息以便调试
-                                String redisKey = "user:" + userId + ":current_conversation";
-                                logger.info("对话存储信息 - Redis键: {}, 值: {}", redisKey, conversationId);
-                                
-                                // 清理会话响应构建器
-                                responseBuilders.remove(session.getId());
-                                responseFutures.remove(session.getId());
-                                logger.info("消息处理强制完成，用户ID: {}", userId);
-                            }
+                            dbSessionIdMappings.remove(session.getId());
                         }
-                    } else {
-                        logger.warn("响应构建器为空，可能出现了错误，会话ID: {}", session.getId());
-                        RuntimeException exception = new RuntimeException("响应构建器为空");
-                        responseFuture.completeExceptionally(exception);
-                        // 发送错误消息
-                        handleError(session, exception);
                     }
                 } catch (Exception e) {
-                    logger.error("检查响应完成时出错: {}", e.getMessage(), e);
-                    responseFuture.completeExceptionally(e);
-                    
-                    // 清理会话响应构建器
-                    responseBuilders.remove(session.getId());
-                    responseFutures.remove(session.getId());
+                    logger.error("超时检测出错: {}", e.getMessage());
                 }
             }).start();
-            
+
         } catch (Exception e) {
             logger.error("处理消息错误: {}", e.getMessage(), e);
             handleError(session, e);
-            // 清理会话响应构建器
             responseBuilders.remove(session.getId());
-            // 清理响应future
-            CompletableFuture<String> future = responseFutures.remove(session.getId());
-            if (future != null && !future.isDone()) {
-                future.completeExceptionally(e);
-            }
+            responseFutures.remove(session.getId());
+            dbSessionIdMappings.remove(session.getId());
         }
     }
 
@@ -236,6 +209,45 @@ public class ChatHandler {
         }
         
         return conversationId;
+    }
+
+    private Long getOrCreateDbSessionId(String userId) {
+        // 解析用户ID（可能是数字ID或用户名）
+        Long dbUserId;
+        try {
+            dbUserId = Long.parseLong(userId);
+        } catch (NumberFormatException e) {
+            // userId是用户名，需要查找数据库获取ID
+            User user = userRepository.findByUsername(userId).orElse(null);
+            if (user == null) {
+                logger.error("找不到用户: {}", userId);
+                throw new RuntimeException("用户不存在: " + userId);
+            }
+            dbUserId = user.getId();
+        }
+
+        String key = "user:" + dbUserId + ":current_db_session";
+        String sessionIdStr = redisTemplate.opsForValue().get(key);
+
+        if (sessionIdStr != null) {
+            try {
+                return Long.parseLong(sessionIdStr);
+            } catch (NumberFormatException e) {
+                logger.warn("无法解析Redis中的sessionId: {}", sessionIdStr);
+            }
+        }
+
+        // 创建新的数据库会话
+        ChatSession newSession = new ChatSession();
+        newSession.setUserId(dbUserId);
+        newSession.setTitle("新对话");
+        ChatSession savedSession = chatSessionRepository.save(newSession);
+
+        // 缓存到Redis
+        redisTemplate.opsForValue().set(key, savedSession.getId().toString(), Duration.ofDays(7));
+        logger.info("为用户 {} 创建新的数据库会话: {}", dbUserId, savedSession.getId());
+
+        return savedSession.getId();
     }
 
     private List<Map<String, String>> getConversationHistory(String conversationId) {
@@ -256,38 +268,78 @@ public class ChatHandler {
         }
     }
 
-    private void updateConversationHistory(String conversationId, String userMessage, String response) {
+    private void updateConversationHistory(String conversationId, String userMessage, String response, String wsSessionId) {
         String key = "conversation:" + conversationId;
         List<Map<String, String>> history = getConversationHistory(conversationId);
-        
+
         // 获取当前时间戳
         String currentTimestamp = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss"));
-        
+
         // 添加用户消息（带时间戳）
         Map<String, String> userMsgMap = new HashMap<>();
         userMsgMap.put("role", "user");
         userMsgMap.put("content", userMessage);
         userMsgMap.put("timestamp", currentTimestamp);
         history.add(userMsgMap);
-        
+
         // 添加助手回复（带时间戳）
         Map<String, String> assistantMsgMap = new HashMap<>();
         assistantMsgMap.put("role", "assistant");
         assistantMsgMap.put("content", response);
         assistantMsgMap.put("timestamp", currentTimestamp);
         history.add(assistantMsgMap);
-        
+
         // 限制历史记录长度，保留最近的20条消息
         if (history.size() > 20) {
             history = history.subList(history.size() - 20, history.size());
         }
-        
+
         try {
             String json = objectMapper.writeValueAsString(history);
             redisTemplate.opsForValue().set(key, json, Duration.ofDays(7));
             logger.debug("更新会话历史，会话ID: {}, 总消息数: {}", conversationId, history.size());
         } catch (JsonProcessingException e) {
             logger.error("序列化对话历史出错: {}, 会话ID: {}", e.getMessage(), conversationId, e);
+        }
+
+        // 保存到 MySQL 数据库
+        Long dbSessionId = dbSessionIdMappings.get(wsSessionId);
+        logger.info("尝试保存到数据库，wsSessionId: {}, dbSessionId: {}", wsSessionId, dbSessionId);
+        if (dbSessionId != null) {
+            try {
+                logger.info("开始保存用户消息到数据库，sessionId: {}", dbSessionId);
+                // 保存用户消息
+                ChatMessage userMsg = new ChatMessage();
+                userMsg.setSessionId(dbSessionId);
+                userMsg.setRole("user");
+                userMsg.setContent(userMessage);
+                chatMessageRepository.save(userMsg);
+                logger.info("用户消息保存成功");
+
+                // 保存助手回复
+                logger.info("开始保存助手回复到数据库，sessionId: {}", dbSessionId);
+                ChatMessage assistantMsg = new ChatMessage();
+                assistantMsg.setSessionId(dbSessionId);
+                assistantMsg.setRole("assistant");
+                assistantMsg.setContent(response);
+                chatMessageRepository.save(assistantMsg);
+                logger.info("助手回复保存成功");
+
+                // 更新会话标题（如果第一条消息）
+                ChatSession chatSession = chatSessionRepository.findById(dbSessionId).orElse(null);
+                if (chatSession != null && "新对话".equals(chatSession.getTitle())) {
+                    String title = userMessage.length() > 30 ? userMessage.substring(0, 30) + "..." : userMessage;
+                    chatSession.setTitle(title);
+                    chatSessionRepository.save(chatSession);
+                    logger.info("会话标题已更新: {}", title);
+                }
+
+                logger.info("消息已保存到数据库，会话ID: {}, 用户消息长度: {}, 回复长度: {}", dbSessionId, userMessage.length(), response.length());
+            } catch (Exception e) {
+                logger.error("保存消息到数据库失败: {}", e.getMessage(), e);
+            }
+        } else {
+            logger.warn("无法获取数据库会话ID，wsSessionId: {}, 映射表大小: {}", wsSessionId, dbSessionIdMappings.size());
         }
     }
 

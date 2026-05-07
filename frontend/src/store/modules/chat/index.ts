@@ -7,6 +7,7 @@ export const useChatStore = defineStore(SetupStoreId.Chat, () => {
   const list = ref<Api.Chat.Message[]>([]);
 
   const store = useAuthStore();
+  const sessionStore = useSessionStore();
 
   const sessionId = ref<string>(''); // WebSocket session ID
 
@@ -36,6 +37,16 @@ export const useChatStore = defineStore(SetupStoreId.Chat, () => {
 
   const scrollToBottom = ref<null | (() => void)>(null);
 
+  // 发送消息（带数据库 sessionId）
+  const sendMessage = (message: string) => {
+    const dbSessionId = sessionStore.currentSessionId;
+    if (dbSessionId) {
+      wsSend(JSON.stringify({ sessionId: dbSessionId, message }));
+    } else {
+      wsSend(message);
+    }
+  };
+
   return {
     input,
     conversationId,
@@ -43,6 +54,7 @@ export const useChatStore = defineStore(SetupStoreId.Chat, () => {
     wsStatus,
     wsData,
     wsSend,
+    sendMessage,
     wsOpen,
     wsClose,
     sessionId,

@@ -191,6 +191,14 @@ declare namespace Api {
     interface Token {
       cmdToken: string;
     }
+
+    interface Session {
+      id: number;
+      userId: number;
+      title: string;
+      createdAt: string;
+      updatedAt: string;
+    }
   }
 
   namespace Document {

@@ -46,7 +46,7 @@ const handleSend = async () => {
     content: input.value.message,
     role: 'user'
   });
-  chatStore.wsSend(input.value.message);
+  chatStore.sendMessage(input.value.message);
   list.value.push({
     content: '',
     role: 'assistant',
@@ -87,29 +87,64 @@ const handShortcut = (e: KeyboardEvent) => {
 </script>
 
 <template>
-  <div class="relative w-full b-1 b-#1c1c1c20 bg-#fff p-4 card-wrapper dark:bg-#1c1c1c">
+  <div class="relative w-full rounded-2xl border-2 border-primary/20 dark:border-primary/40 bg-white dark:bg-#1c1c1c shadow-lg p-4 overflow-hidden">
+    <!-- 顶部渐变装饰线 -->
+    <div class="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-primary-400 via-primary-500 to-primary-600"></div>
+
     <textarea
       ref="inputRef"
       v-model.trim="input.message"
-      placeholder="给 派聪明 发送消息"
-      class="min-h-10 w-full cursor-text resize-none b-none bg-transparent color-#333 caret-[rgb(var(--primary-color))] outline-none dark:color-#f1f1f1"
+      placeholder="给 派聪明 发送消息..."
+      class="min-h-12 w-full cursor-text resize-none border-none bg-transparent text-base text-gray-700 dark:text-gray-200 outline-none placeholder:text-gray-400"
       @keydown="handShortcut"
     />
-    <div class="flex items-center justify-between pt-2">
-      <div class="flex items-center text-18px color-gray-500">
-        <NText class="text-14px">连接状态：</NText>
-        <icon-eos-icons:loading v-if="wsStatus === 'CONNECTING'" class="color-yellow" />
-        <icon-fluent:plug-connected-checkmark-20-filled v-else-if="wsStatus === 'OPEN'" class="color-green" />
-        <icon-tabler:plug-connected-x v-else class="color-red" />
+
+    <div class="flex items-center justify-between pt-3 mt-2 border-t border-gray-100 dark:border-gray-700">
+      <div class="flex items-center gap-2">
+        <NText class="text-12px text-gray-400">
+          <span class="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-700">Enter</span> 发送
+          <span class="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-700 ml-2">Shift+Enter</span> 换行
+        </NText>
+        <div class="flex items-center text-16px ml-2">
+          <NText class="text-12px">连接：</NText>
+          <icon-eos-icons:loading v-if="wsStatus === 'CONNECTING'" class="color-yellow animate-spin" />
+          <icon-fluent:plug-connected-checkmark-20-filled v-else-if="wsStatus === 'OPEN'" class="color-green" />
+          <icon-tabler:plug-connected-x v-else class="color-red" />
+        </div>
       </div>
-      <NButton :disabled="sendable" strong circle type="primary" @click="handleSend">
+      <NButton
+        :disabled="sendable"
+        strong
+        circle
+        type="primary"
+        size="large"
+        class="transition-all duration-200 hover:scale-105"
+        @click="handleSend"
+      >
         <template #icon>
-          <icon-material-symbols:stop-rounded v-if="isSending" />
-          <icon-guidance:send v-else />
+          <icon-material-symbols:stop-rounded v-if="isSending" class="text-20px animate-pulse" />
+          <icon-guidance:send v-else class="text-20px" />
         </template>
       </NButton>
     </div>
   </div>
 </template>
 
-<style scoped></style>
+<style scoped>
+textarea:focus {
+  outline: none;
+}
+
+.animate-spin {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+</style>

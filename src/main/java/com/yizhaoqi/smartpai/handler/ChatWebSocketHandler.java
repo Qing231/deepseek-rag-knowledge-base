@@ -108,14 +108,21 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
         String path = session.getUri().getPath();
         String[] segments = path.split("/");
         String jwtToken = segments[segments.length - 1];
-        
-        // 从JWT令牌中提取用户名
+
+        // 从JWT令牌中提取数据库用户ID
+        String userId = jwtUtils.extractUserIdFromToken(jwtToken);
+        if (userId != null) {
+            logger.debug("从JWT令牌中提取的用户ID: {}", userId);
+            return userId;
+        }
+
+        // 降级：提取用户名
         String username = jwtUtils.extractUsernameFromToken(jwtToken);
         if (username == null) {
-            logger.warn("无法从JWT令牌中提取用户名，使用令牌作为用户ID: {}", jwtToken);
+            logger.warn("无法从JWT令牌中提取用户信息，使用令牌作为用户ID: {}", jwtToken);
             return jwtToken;
         }
-        
+
         logger.debug("从JWT令牌中提取的用户名: {}", username);
         return username;
     }

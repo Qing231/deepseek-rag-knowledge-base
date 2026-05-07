@@ -44,7 +44,11 @@ async function getList() {
     params: params.value
   });
   if (!error) {
-    list.value = data;
+    // 给历史消息设置默认 status，确保正确显示
+    list.value = data.map(msg => ({
+      ...msg,
+      status: msg.status || 'finished'
+    }));
   }
   loading.value = false;
 }

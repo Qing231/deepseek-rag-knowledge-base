@@ -1,8 +1,9 @@
 <script setup lang="ts">
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
-import { nextTick } from 'vue';
+import { nextTick, onMounted } from 'vue';
 import { VueMarkdownIt } from 'vue-markdown-shiki';
 import { formatDate } from '@/utils/common';
+import { NCard, NAvatar, NText, NButton } from 'naive-ui';
 defineOptions({ name: 'ChatMessage' });
 
 const props = defineProps<{
@@ -21,96 +22,6 @@ const chatStore = useChatStore();
 
 // 存储文件名和对应的事件处理
 const sourceFiles = ref<Array<{fileName: string, id: string, referenceNumber: number, fileMd5?: string}>>([]);
-
-// 处理来源文件链接的函数
-function processSourceLinks(text: string): string {
-  // 重置来源文件列表，避免重复
-  sourceFiles.value = [];
-
-  // 新格式：匹配 (来源#数字: 文件名 | MD5:xxx) 的正则表达式，兼容全角括号
-  // 格式示例：(来源#1: test.txt | MD5:abc123) 或 (来源#1: test.txt|MD5:abc123)
-  const newSourcePattern = /([\(（])来源#(\d+):\s*([^|\n\r（）]+?)\s*\|\s*MD5:\s*([a-fA-F0-9]+)([\)）])/g;
-
-  // 先处理新格式（包含MD5）
-  let processedText = text.replace(newSourcePattern, (_match, leftParen, sourceNum, fileName, fileMd5, rightParen) => {
-    const linkClass = 'source-file-link';
-    const trimmedFileName = fileName.trim();
-    const trimmedMd5 = fileMd5.trim();
-    const fileId = `source-file-${sourceFiles.value.length}`;
-    const referenceNumber = parseInt(sourceNum, 10);
-
-    // 存储文件信息（包含文件名和MD5）
-    sourceFiles.value.push({
-      fileName: trimmedFileName,
-      id: fileId,
-      referenceNumber,
-      fileMd5: trimmedMd5
-    });
-
-    const lp = leftParen === '(' ? '(' : '（';
-    const rp = rightParen === ')' ? ')' : '）';
-
-    // 显示格式：来源#1: test.txt | MD5:abc...
-    return `${lp}来源#${sourceNum}: <span class="${linkClass}" data-file-id="${fileId}">${trimmedFileName} | MD5:${trimmedMd5.substring(0, 8)}...</span>${rp}`;
-  });
-
-  // 旧格式：匹配 (来源#数字: 文件名) 的正则表达式，兼容全角括号和无括号格式
-  // 用于向后兼容旧的引用格式
-  const oldSourcePattern = /([\(（])来源#(\d+):\s*([^\n\r（）]+?)([\)）])/g;
-
-  processedText = processedText.replace(oldSourcePattern, (_match, leftParen, sourceNum, fileName, rightParen) => {
-    const linkClass = 'source-file-link';
-    const trimmedFileName = fileName.trim();
-    const fileId = `source-file-${sourceFiles.value.length}`;
-    const referenceNumber = parseInt(sourceNum, 10);
-
-    // 存储文件信息（旧格式，没有MD5）
-    sourceFiles.value.push({
-      fileName: trimmedFileName,
-      id: fileId,
-      referenceNumber
-    });
-
-    const lp = leftParen || '';
-    const rp = rightParen || '';
-
-    return `${lp}来源#${sourceNum}: <span class="${linkClass}" data-file-id="${fileId}">${trimmedFileName}</span>${rp}`;
-  });
-
-  return processedText;
-}
-
-const content = computed(() => {
-  chatStore.scrollToBottom?.();
-  const rawContent = props.msg.content ?? '';
-
-  // 只对助手消息处理来源链接
-  if (props.msg.role === 'assistant') {
-    return processSourceLinks(rawContent);
-  }
-
-  return rawContent;
-});
-
-// 处理内容点击事件（事件委托）
-function handleContentClick(event: MouseEvent) {
-  const target = event.target as HTMLElement;
-
-  // 检查点击的是否是文件链接
-  if (target.classList.contains('source-file-link')) {
-    const fileId = target.getAttribute('data-file-id');
-    if (fileId) {
-      const file = sourceFiles.value.find(f => f.id === fileId);
-      if (file) {
-        handleSourceFileClick({
-          fileName: file.fileName,
-          referenceNumber: file.referenceNumber,
-          fileMd5: file.fileMd5
-        });
-      }
-    }
-  }
-}
 
 // 处理来源文件点击事件
 async function handleSourceFileClick(fileInfo: { fileName: string, referenceNumber: number, fileMd5?: string }) {
@@ -206,61 +117,107 @@ async function handleSourceFileClick(fileInfo: { fileName: string, referenceNumb
     window.$message?.error(`文件下载失败: ${fileName}`);
   }
 }
+
+// 处理内容点击事件（事件委托）
+function handleContentClick(event: MouseEvent) {
+  const target = event.target as HTMLElement;
+
+  // 检查点击的是否是文件链接（通过文本内容匹配）
+  const textContent = target.textContent || '';
+  const sourcePattern = /^来源#\d+:/;
+  if (sourcePattern.test(textContent)) {
+    // 从文本中提取引用编号
+    const match = textContent.match(/来源#(\d+):/);
+    if (match) {
+      const referenceNumber = parseInt(match[1], 10);
+      const parentText = target.parentElement?.textContent || textContent;
+      // 提取文件名
+      const fileNameMatch = parentText.match(/来源#\d+:\s*([^|\n]+)/);
+      const fileName = fileNameMatch ? fileNameMatch[1].trim() : '未知文件';
+
+      handleSourceFileClick({
+        fileName,
+        referenceNumber
+      });
+    }
+  }
+}
+
+const content = computed(() => {
+  chatStore.scrollToBottom?.();
+  return props.msg.content ?? '';
+});
 </script>
 
 <template>
-  <div class="mb-8 flex-col gap-2">
-    <div v-if="msg.role === 'user'" class="flex items-center gap-4">
-      <NAvatar class="bg-success">
+  <div class="mb-6 flex-col gap-2">
+    <!-- 用户消息：右侧显示 -->
+    <div v-if="msg.role === 'user'" class="flex items-start gap-3 justify-end">
+      <div class="flex-col gap-1 items-end max-w-70%">
+        <div class="flex items-center gap-2">
+          <NText class="text-3 color-gray-500">{{ formatDate(msg.timestamp) }}</NText>
+          <NText class="text-4 font-bold">{{ authStore.userInfo.username }}</NText>
+        </div>
+        <div class="message-bubble-user px-4 py-3 rounded-2xl rounded-br-sm bg-gradient-to-r from-primary-500 to-primary-600 text-white shadow-lg">
+          <NText class="text-4">{{ content }}</NText>
+        </div>
+      </div>
+      <NAvatar round class="bg-success shadow-md" :size="40">
         <SvgIcon icon="ph:user-circle" class="text-icon-large color-white" />
       </NAvatar>
-      <div class="flex-col gap-1">
-        <NText class="text-4 font-bold">{{ authStore.userInfo.username }}</NText>
-        <NText class="text-3 color-gray-500">{{ formatDate(msg.timestamp) }}</NText>
-      </div>
     </div>
-    <div v-else class="flex items-center gap-4">
-      <NAvatar class="bg-primary">
+
+    <!-- AI消息：左侧显示 -->
+    <div v-else class="flex items-start gap-3">
+      <NAvatar round class="bg-primary shadow-md" :size="40">
         <SystemLogo class="text-6 text-white" />
       </NAvatar>
-      <div class="flex-col gap-1">
-        <NText class="text-4 font-bold">派聪明</NText>
-        <NText class="text-3 color-gray-500">{{ formatDate(msg.timestamp) }}</NText>
+      <div class="flex-col gap-1 max-w-70%">
+        <div class="flex items-center gap-2">
+          <NText class="text-4 font-bold text-primary">派聪明</NText>
+          <NText class="text-3 color-gray-500">{{ formatDate(msg.timestamp) }}</NText>
+        </div>
+        <!-- 加载状态 -->
+        <NText v-if="msg.status === 'pending'">
+          <icon-eos-icons:three-dots-loading class="text-8" />
+        </NText>
+        <!-- 错误状态 -->
+        <NCard v-else-if="msg.status === 'error'" embedded class="shadow-sm border border-red-200 dark:border-red-800">
+          <NText class="italic text-red-500">服务器繁忙，请稍后再试</NText>
+        </NCard>
+        <!-- 正常消息 -->
+        <NCard v-else embedded class="shadow-md hover:shadow-lg transition-shadow duration-200" @click="handleContentClick">
+          <!-- assistant 消息使用 VueMarkdownIt 渲染 -->
+          <VueMarkdownIt v-if="msg.role === 'assistant'" :content="msg.content ?? ''" />
+          <!-- 用户消息直接显示 -->
+          <NText v-else class="text-4">{{ content }}</NText>
+        </NCard>
       </div>
     </div>
-    <NText v-if="msg.status === 'pending'">
-      <icon-eos-icons:three-dots-loading class="ml-12 mt-2 text-8" />
-    </NText>
-    <NText v-else-if="msg.status === 'error'" class="ml-12 mt-2 italic">服务器繁忙，请稍后再试</NText>
-    <div v-else-if="msg.role === 'assistant'" class="mt-2 pl-12" @click="handleContentClick">
-      <VueMarkdownIt :content="content" />
-    </div>
-    <NText v-else-if="msg.role === 'user'" class="ml-12 mt-2 text-4">{{ content }}</NText>
-    <NDivider class="ml-12 w-[calc(100%-3rem)] mb-0! mt-2!" />
-    <div class="ml-12 flex gap-4">
-      <NButton quaternary @click="handleCopy(msg.content)">
+
+    <!-- 操作按钮 -->
+    <div v-if="msg.status !== 'pending'" class="flex gap-2 ml-12" :class="msg.role === 'user' ? 'justify-end pr-12' : ''">
+      <NButton quaternary size="tiny" @click="handleCopy(msg.content)">
         <template #icon>
-          <icon-mynaui:copy />
+          <icon-mynaui:copy class="text-14px" />
         </template>
+        复制
       </NButton>
     </div>
   </div>
 </template>
 
 <style scoped lang="scss">
-:deep(.source-file-link) {
-  color: #1890ff;
-  cursor: pointer;
-  text-decoration: underline;
-  transition: color 0.2s;
+.message-bubble-user {
+  word-wrap: break-word;
+  max-width: 100%;
+}
+</style>
+:deep(.n-card__content) {
+  padding: 16px !important;
+}
 
-  &:hover {
-    color: #40a9ff;
-    text-decoration: none;
-  }
-
-  &:active {
-    color: #096dd9;
-  }
+:deep(.markdown-body) {
+  background: transparent !important;
 }
 </style>
